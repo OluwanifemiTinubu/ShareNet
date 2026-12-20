@@ -65,6 +65,10 @@ class ShareService : Service() {
     // socket the service no longer owns, and break the NEXT session.
     private val pendingRetries = mutableSetOf<Runnable>()
 
+    /** Persist connection history across app restarts. */
+    private val historyFile: java.io.File
+        get() = java.io.File(filesDir, "connection_history.csv")
+
     private val ticker = object : Runnable {
         override fun run() {
             tick()
@@ -272,6 +276,7 @@ class ShareService : Service() {
             captivePortalEnabled = true,
             hotspotMode = true,
             proxyAuthPin = sessionPin,
+            historyFile = historyFile,
         ) { msg -> log("proxy: $msg") }
         try {
             candidate.apkContext = this
@@ -293,6 +298,7 @@ class ShareService : Service() {
                         captivePortalEnabled = true,
                         hotspotMode = true,
                         proxyAuthPin = sessionPin,
+                        historyFile = historyFile,
                     ) { msg -> log("proxy: $msg") }
                     fallback.apkContext = this
                     fallback.start()
@@ -447,6 +453,7 @@ class ShareService : Service() {
             stats = stats,
             captivePortalEnabled = true,
             proxyAuthPin = sessionPin,
+            historyFile = historyFile,
         ) { msg -> log("proxy: $msg") }
         try {
             candidate.apkContext = this
@@ -469,6 +476,7 @@ class ShareService : Service() {
             stats = stats,
             captivePortalEnabled = true,
             proxyAuthPin = sessionPin,
+            historyFile = historyFile,
         ) { msg ->
             log("proxy: $msg")
         }

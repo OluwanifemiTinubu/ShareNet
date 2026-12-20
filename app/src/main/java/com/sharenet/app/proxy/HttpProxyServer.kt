@@ -113,16 +113,52 @@ class ConnectionLogger(private val log: (String) -> Unit) {
  * Ring buffer of recent connection events for abuse detection.
  * Keeps the last 100 entries — enough to detect patterns without memory pressure.
  */
-class ConnectionHistory(maxSize: Int = 100) {
+class ConnectionHistory(maxSize: Int = 100, private val file: java.io.File? = null) {
     private val entries = ArrayDeque<HistoryEntry>(maxSize)
     private val maxSize = maxSize
     private val lock = Any()
+
+    init { load() }
 
     /** Record a completed connection. */
     fun record(clientIp: String, bytesUp: Long, bytesDown: Long, durationMs: Long) {
         synchronized(lock) {
             if (entries.size >= maxSize) entries.removeFirst()
             entries.addLast(HistoryEntry(clientIp, bytesUp, bytesDown, durationMs, System.currentTimeMillis()))
+            save()
+        }
+    }
+
+    private fun load() {
+        val f = file ?: return
+        try {
+            if (!f.exists()) return
+            val lines = f.readLines()
+            for (line in lines) {
+                val parts = line.split(",")
+                if (parts.size != 5) continue
+                val ip = parts[0]
+                val up = parts[1].toLongOrNull() ?: continue
+                val down = parts[2].toLongOrNull() ?: continue
+                val dur = parts[3].toLongOrNull() ?: continue
+                val ts = parts[4].toLongOrNull() ?: continue
+                if (entries.size >= maxSize) entries.removeFirst()
+                entries.addLast(HistoryEntry(ip, up, down, dur, ts))
+            }
+        } catch (_: Exception) {
+            // Corrupt file — ignore and start fresh
+        }
+    }
+
+    private fun save() {
+        val f = file ?: return
+        try {
+            f.parentFile?.mkdirs()
+            f.writeText(entries.joinToString("\n") { e ->
+                "${e.clientIp},${e.bytesUp},${e.bytesDown},${e.durationMs},${e.timestamp}"
+            })
+        } catch (_: Exception) {
+            // Disk full or permission issue — keep in-memory data
         }
     }
 
@@ -164,6 +200,47 @@ data class AbuseReport(
 )
 
 /**
+ * Per-client bandwidth limiter (token bucket per IP).
+ * Prevents a single client from hogging all the shared bandwidth.
+ * A limit of 0 means unlimited (no throttling).
+ */
+class BandwidthLimiter(@Volatile var bytesPerSecond: Long = 0L) {
+    private class Bucket(var tokens: Double, var lastRefillNs: Long)
+    private val buckets = ConcurrentHashMap<String, Bucket>()
+    private val lock = Any()
+
+    /** Throttle [bytes] for [clientIp]. Sleeps if the client is over its limit. */
+    fun throttle(clientIp: String, bytes: Int) {
+        val limit = bytesPerSecond
+        if (limit <= 0L || bytes <= 0) return
+        val now = System.nanoTime()
+        var waitNs = 0L
+        synchronized(lock) {
+            val bucket = buckets.getOrPut(clientIp) { Bucket(limit.toDouble(), now) }
+            val elapsed = now - bucket.lastRefillNs
+            if (elapsed > 0) {
+                bucket.tokens = minOf(bucket.tokens + (elapsed.toDouble() / 1_000_000_000.0) * limit, limit.toDouble())
+                bucket.lastRefillNs = now
+            }
+            if (bucket.tokens >= bytes) {
+                bucket.tokens -= bytes
+            } else {
+                val deficit = bytes - bucket.tokens
+                bucket.tokens = 0.0
+                waitNs = (deficit / limit * 1_000_000_000.0).toLong()
+            }
+        }
+        if (waitNs > 0) {
+            try {
+                Thread.sleep(waitNs / 1_000_000, (waitNs % 1_000_000).toInt())
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
+    }
+}
+
+/**
  * A small, dependency-free HTTP proxy server — the heart of ShareNet.
  *
  * Clients (laptops, phones, tablets) join the phone's Wi-Fi Direct network and
@@ -189,6 +266,8 @@ class HttpProxyServer(
     private val captivePortalEnabled: Boolean = false,
     private val hotspotMode: Boolean = false,
     private val proxyAuthPin: String? = null,
+    private val bandwidthLimitBytesPerSec: Long = 0L,
+    private val historyFile: java.io.File? = null,
     private val log: (String) -> Unit = {},
 ) {
 
@@ -198,7 +277,8 @@ class HttpProxyServer(
     private val clientSockets: MutableSet<Socket> = Collections.synchronizedSet(mutableSetOf())
     private val rateLimiter = RateLimiter(log = log)
     private val connLogger = ConnectionLogger(log)
-    private val connectionHistory = ConnectionHistory()
+    private val connectionHistory = ConnectionHistory(file = historyFile)
+    private val bandwidthLimiter = BandwidthLimiter(bandwidthLimitBytesPerSec)
     private val bannedIps = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
     private val adminSessions = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
     private var adminSessionCounter = 0L
@@ -342,7 +422,7 @@ class HttpProxyServer(
     }
 
     /** SOCKS5 handler, inlined from Socks5ProxyServer for unified port. */
-    private val socks5Handler = Socks5InlineHandler(stats, destinationPolicy) { log("socks5: $it") }
+    private val socks5Handler = Socks5InlineHandler(stats, destinationPolicy, bandwidthLimiter) { log("socks5: $it") }
 
     private fun handleClient(socket: Socket) {
         val clientIp = socket.inetAddress?.hostAddress ?: "unknown"
@@ -367,7 +447,7 @@ class HttpProxyServer(
             }
             // HTTP protocol — reconstruct by wrapping first byte back
             val wrappedInput = FirstByteInputStream(firstByte, input)
-            serve(wrappedInput, output)
+            serve(wrappedInput, output, clientIp)
         } catch (e: Exception) {
             if (running.get()) connLogger.onError(clientIp, e.message ?: "unknown")
         } finally {
@@ -382,7 +462,7 @@ class HttpProxyServer(
         }
     }
 
-    private fun serve(input: InputStream, output: OutputStream) {
+    private fun serve(input: InputStream, output: OutputStream, clientIp: String) {
         var keepAlive = true
         while (keepAlive && running.get()) {
             val head = readHead(input) ?: return
@@ -406,15 +486,15 @@ class HttpProxyServer(
             connLogger.onRequest("client", request.method, request.host, request.port)
             when (request.kind) {
                 RequestKind.CONNECT -> {
-                    connLogger.onConnectTunnel("client", request.host, request.port)
-                    handleConnect(request, input, output)
+                    connLogger.onConnectTunnel(clientIp, request.host, request.port)
+                    handleConnect(request, input, output, clientIp)
                     return
                 }
                 RequestKind.PLAIN -> {
                     if (captivePortalEnabled) {
-                        keepAlive = handleCaptivePortal(request, input, output)
+                        keepAlive = handleCaptivePortal(request, input, output, clientIp)
                     } else {
-                        keepAlive = handleHttp(request, input, output)
+                        keepAlive = handleHttp(request, input, output, clientIp)
                     }
                 }
             }
@@ -620,6 +700,12 @@ class HttpProxyServer(
                 val ip = lowerPath.substringAfter("/admin/api/unban/").removeSuffix("/")
                 serveAdminUnban(output, ip)
             }
+            lowerPath.startsWith("/admin/api/limit/") -> {
+                val limit = lowerPath.substringAfter("/admin/api/limit/").removeSuffix("/").toLongOrNull() ?: 0L
+                bandwidthLimiter.bytesPerSecond = limit
+                log("admin: set bandwidth limit to $limit bytes/s")
+                serveAdminJson(output, "{\"ok\":true,\"bytesPerSecond\":$limit}")
+            }
             else -> serveAdminDashboard(output, host, port)
         }
     }
@@ -667,6 +753,7 @@ class HttpProxyServer(
             append("\"rejectedConnections\":").append(snapshot.connectionsRejected).append(',')
             append("\"authRejections\":").append(snapshot.authRejections).append(',')
             append("\"rateLimitActive\":").append(rateLimitSnapshot.totalActive).append(',')
+            append("\"bandwidthLimit\":").append(bandwidthLimiter.bytesPerSecond).append(',')
             append("\"perIp\":[")
             append(perIpJson)
             append("],\"abuse\":{\"recentConnections\":").append(abuseReport.totalRecentConnections).append(',')
@@ -751,6 +838,7 @@ class HttpProxyServer(
         request: Request,
         input: InputStream,
         output: OutputStream,
+        clientIp: String,
     ): Boolean {
         val path = request.path
         val host = request.host
@@ -758,7 +846,7 @@ class HttpProxyServer(
         val proxyAddr = "$host:$portNum"
 
         if (request.absoluteTarget) {
-            return handleHttp(request, input, output)
+            return handleHttp(request, input, output, clientIp)
         }
 
         val lowerPath = path.lowercase()
@@ -930,6 +1018,7 @@ class HttpProxyServer(
             append("\"rejectedConnections\":").append(snapshot.connectionsRejected).append(',')
             append("\"authRejections\":").append(snapshot.authRejections).append(',')
             append("\"rateLimitTotal\":").append(rateLimitSnapshot.totalActive).append(',')
+            append("\"bandwidthLimit\":").append(bandwidthLimiter.bytesPerSecond).append(',')
             append("\"abuse\":{\"recentConnections\":").append(abuseReport.totalRecentConnections).append(',')
             append("\"suspiciousIps\":[")
             append(suspiciousJson)
@@ -1071,7 +1160,7 @@ class HttpProxyServer(
 
     // ── Plain HTTP forwarding ───────────────────────────────────────────────
 
-    private fun handleHttp(req: Request, input: InputStream, output: OutputStream): Boolean {
+    private fun handleHttp(req: Request, input: InputStream, output: OutputStream, clientIp: String): Boolean {
         if (!destinationPolicy.allow(req.host)) {
             writeSimpleResponse(output, 403, "Forbidden")
             return false
@@ -1110,8 +1199,8 @@ class HttpProxyServer(
             originOutput.write(head.toString().toByteArray(Charsets.ISO_8859_1))
 
             when {
-                req.chunked -> forwardChunked(input, originOutput, stats.bytesFromClients)
-                req.contentLength > 0L -> copyN(input, originOutput, req.contentLength, stats.bytesFromClients)
+                req.chunked -> forwardChunked(input, originOutput, stats.bytesFromClients, clientIp)
+                req.contentLength > 0L -> copyN(input, originOutput, req.contentLength, stats.bytesFromClients, clientIp)
             }
             originOutput.flush()
 
@@ -1151,10 +1240,10 @@ class HttpProxyServer(
             if (isWebSocket && isUpgrade) {
                 val done = AtomicBoolean(false)
                 val upstream = Thread {
-                    runCatching { pump(input, origin.getOutputStream(), stats.bytesFromClients, done) }
+                    runCatching { pump(input, origin.getOutputStream(), stats.bytesFromClients, done, clientIp) }
                 }
                 val downstream = Thread {
-                    runCatching { pump(originInput, output, stats.bytesToClients, done) }
+                    runCatching { pump(originInput, output, stats.bytesToClients, done, clientIp) }
                 }
                 upstream.start()
                 downstream.start()
@@ -1166,17 +1255,17 @@ class HttpProxyServer(
             return when {
                 isHead -> req.keepAlive
                 responseChunked -> {
-                    forwardChunked(originInput, output, stats.bytesToClients)
+                    forwardChunked(originInput, output, stats.bytesToClients, clientIp)
                     output.flush()
                     req.keepAlive
                 }
                 contentLength != null -> {
-                    copyN(originInput, output, contentLength, stats.bytesToClients)
+                    copyN(originInput, output, contentLength, stats.bytesToClients, clientIp)
                     output.flush()
                     req.keepAlive
                 }
                 else -> {
-                    copyUntilEof(originInput, output, stats.bytesToClients)
+                    copyUntilEof(originInput, output, stats.bytesToClients, clientIp)
                     output.flush()
                     false
                 }
@@ -1190,7 +1279,7 @@ class HttpProxyServer(
 
     // ── CONNECT tunneling ───────────────────────────────────────────────────
 
-    private fun handleConnect(req: Request, input: InputStream, output: OutputStream) {
+    private fun handleConnect(req: Request, input: InputStream, output: OutputStream, clientIp: String) {
         if (!destinationPolicy.allow(req.host)) {
             runCatching {
                 output.write("HTTP/1.1 403 Forbidden\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
@@ -1218,10 +1307,10 @@ class HttpProxyServer(
 
             val done = AtomicBoolean(false)
             val upstream = Thread {
-                runCatching { pump(input, origin.getOutputStream(), stats.bytesFromClients, done) }
+                runCatching { pump(input, origin.getOutputStream(), stats.bytesFromClients, done, clientIp) }
             }
             val downstream = Thread {
-                runCatching { pump(origin.getInputStream(), output, stats.bytesToClients, done) }
+                runCatching { pump(origin.getInputStream(), output, stats.bytesToClients, done, clientIp) }
             }
             upstream.start()
             downstream.start()
@@ -1239,13 +1328,14 @@ class HttpProxyServer(
         }
     }
 
-    private fun pump(from: InputStream, to: OutputStream, counter: AtomicLong, done: AtomicBoolean) {
+    private fun pump(from: InputStream, to: OutputStream, counter: AtomicLong, done: AtomicBoolean, clientIp: String) {
         val buf = ByteArray(BUFFER)
         try {
             while (!done.get()) {
                 val n = from.read(buf)
                 if (n < 0) break
                 if (n > 0) {
+                    bandwidthLimiter.throttle(clientIp, n)
                     to.write(buf, 0, n)
                     to.flush()
                     counter.addAndGet(n.toLong())
@@ -1259,30 +1349,32 @@ class HttpProxyServer(
 
     // ── Stream helpers ──────────────────────────────────────────────────────
 
-    private fun copyN(from: InputStream, to: OutputStream, length: Long, counter: AtomicLong) {
+    private fun copyN(from: InputStream, to: OutputStream, length: Long, counter: AtomicLong, clientIp: String) {
         val buf = ByteArray(BUFFER)
         var remaining = length
         while (remaining > 0L) {
             val n = from.read(buf, 0, minOf(BUFFER.toLong(), remaining).toInt())
             if (n < 0) return
+            bandwidthLimiter.throttle(clientIp, n)
             to.write(buf, 0, n)
             counter.addAndGet(n.toLong())
             remaining -= n
         }
     }
 
-    private fun copyUntilEof(from: InputStream, to: OutputStream, counter: AtomicLong) {
+    private fun copyUntilEof(from: InputStream, to: OutputStream, counter: AtomicLong, clientIp: String) {
         val buf = ByteArray(BUFFER)
         while (true) {
             val n = from.read(buf)
             if (n < 0) return
+            bandwidthLimiter.throttle(clientIp, n)
             to.write(buf, 0, n)
             to.flush()
             counter.addAndGet(n.toLong())
         }
     }
 
-    private fun forwardChunked(from: InputStream, to: OutputStream, counter: AtomicLong) {
+    private fun forwardChunked(from: InputStream, to: OutputStream, counter: AtomicLong, clientIp: String) {
         while (true) {
             val sizeLine = readLine(from) ?: return
             val size = sizeLine.substringBefore(';').trim().toLongOrNull() ?: return
@@ -1296,7 +1388,7 @@ class HttpProxyServer(
                     if (trailer.isEmpty()) return
                 }
             }
-            copyN(from, to, size, counter)
+            copyN(from, to, size, counter, clientIp)
             writeLine(to, "")
             counter.addAndGet(2L)
         }
@@ -2106,6 +2198,24 @@ tr:last-child td{border-bottom:none}
   </div>
 
   <div class="section">
+    <div class="section-title"><span class="icon">&#128278;</span> Per-Client Bandwidth Limit</div>
+    <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
+      <span style="font-size:12px;color:var(--t2)">Current limit:</span>
+      <span id="bw-current" style="font-family:var(--mono);font-weight:700;color:var(--ac)">Unlimited</span>
+      <select id="bw-select" style="padding:8px 12px;border-radius:8px;background:var(--s2);border:1px solid var(--bd);color:var(--tx);font-size:12px;font-weight:600;outline:none">
+        <option value="0">Unlimited</option>
+        <option value="262144">256 KB/s</option>
+        <option value="524288">512 KB/s</option>
+        <option value="1048576">1 MB/s</option>
+        <option value="2097152">2 MB/s</option>
+        <option value="5242880">5 MB/s</option>
+      </select>
+      <button onclick="setLimit()" style="padding:8px 16px;border-radius:8px;border:none;background:var(--ac);color:#000;font-size:12px;font-weight:700;cursor:pointer">Apply</button>
+    </div>
+    <div style="font-size:11px;color:var(--t3);margin-top:8px">Prevents one client from using all the shared speed. Applies to both HTTP and SOCKS5 connections.</div>
+  </div>
+
+  <div class="section">
     <div class="section-title"><span class="icon">&#128101;</span> Connected Clients</div>
     <div id="clients-body"><div class="empty">No clients connected yet</div></div>
   </div>
@@ -2129,6 +2239,8 @@ function fmtd(b){if(b>=1073741824)return(b/1073741824).toFixed(2)+' GB';if(b>=10
 function doKick(ip){fetch('/admin/api/kick/'+ip).then(function(){poll()})}
 function doBan(ip){fetch('/admin/api/ban/'+ip).then(function(){poll()})}
 function doUnban(ip){fetch('/admin/api/unban/'+ip).then(function(){poll()})}
+function setLimit(){var v=document.getElementById('bw-select').value;fetch('/admin/api/limit/'+v,{credentials:'same-origin'}).then(function(){poll()})}
+function bwLabel(b){if(b<=0)return 'Unlimited';if(b>=1048576)return (b/1048576).toFixed(1)+' MB/s';return Math.round(b/1024)+' KB/s'}
 function poll(){fetch('/admin/live',{credentials:'same-origin'}).then(function(r){return r.json()}).then(function(d){
   document.getElementById('s-up').textContent=fmtd(d.bytesUp);
   document.getElementById('s-down').textContent=fmtd(d.bytesDown);
@@ -2136,6 +2248,7 @@ function poll(){fetch('/admin/live',{credentials:'same-origin'}).then(function(r
   document.getElementById('s-total').textContent=d.totalConnections;
   document.getElementById('s-rejected').textContent=d.rejectedConnections;
   document.getElementById('s-auth').textContent=d.authRejections;
+  if(d.bandwidthLimit!==undefined){document.getElementById('bw-current').textContent=bwLabel(d.bandwidthLimit);var sel=document.getElementById('bw-select');if(sel && sel.value!=String(d.bandwidthLimit)) sel.value=String(d.bandwidthLimit);}
   var now=Date.now(),dt=(now-_lt)/1000;
   if(dt>0){
     var us=(d.bytesUp-_lu)/dt,ds=(d.bytesDown-_ld)/dt;
@@ -2232,6 +2345,7 @@ private class FirstByteInputStream(private val firstByte: Int, private val deleg
 private class Socks5InlineHandler(
     private val stats: ProxyStats,
     private val destinationPolicy: DestinationPolicy,
+    private val bandwidthLimiter: BandwidthLimiter,
     private val log: (String) -> Unit,
 ) {
     companion object {
@@ -2253,6 +2367,7 @@ private class Socks5InlineHandler(
     }
 
     fun handleClient(socket: Socket, firstByte: Int, input: BufferedInputStream, output: BufferedOutputStream) {
+        val clientIp = socket.inetAddress?.hostAddress ?: "unknown"
         try {
             stats.activeConnections.incrementAndGet()
             // First byte is already 0x05, so the version is known.
@@ -2272,7 +2387,7 @@ private class Socks5InlineHandler(
             val atyp = input.read()
 
             when (cmd) {
-                CMD_CONNECT -> handleConnect(input, output, atyp)
+                CMD_CONNECT -> handleConnect(input, output, atyp, clientIp)
                 CMD_UDP_ASSOCIATE -> {
                     // For simplicity, we don't support UDP ASSOCIATE yet in unified mode
                     sendReply(output, REP_COMMAND_NOT_SUPPORTED)
@@ -2286,7 +2401,7 @@ private class Socks5InlineHandler(
         }
     }
 
-    private fun handleConnect(input: BufferedInputStream, output: BufferedOutputStream, atyp: Int) {
+    private fun handleConnect(input: BufferedInputStream, output: BufferedOutputStream, atyp: Int, clientIp: String) {
         val (destHost, destPort) = readAddress(input, atyp) ?: run {
             sendReply(output, REP_ADDRESS_TYPE_NOT_SUPPORTED)
             return
@@ -2304,10 +2419,10 @@ private class Socks5InlineHandler(
 
             val done = AtomicBoolean(false)
             val upstream = Thread {
-                runCatching { pump(input, origin.getOutputStream(), stats.bytesFromClients, done) }
+                runCatching { pump(input, origin.getOutputStream(), stats.bytesFromClients, done, clientIp) }
             }
             val downstream = Thread {
-                runCatching { pump(origin.getInputStream(), output, stats.bytesToClients, done) }
+                runCatching { pump(origin.getInputStream(), output, stats.bytesToClients, done, clientIp) }
             }
             upstream.start()
             downstream.start()
@@ -2374,13 +2489,14 @@ private class Socks5InlineHandler(
         output.flush()
     }
 
-    private fun pump(from: InputStream, to: OutputStream, counter: AtomicLong, done: AtomicBoolean) {
+    private fun pump(from: InputStream, to: OutputStream, counter: AtomicLong, done: AtomicBoolean, clientIp: String) {
         val buf = ByteArray(BUFFER)
         try {
             while (!done.get()) {
                 val n = from.read(buf)
                 if (n < 0) break
                 if (n > 0) {
+                    bandwidthLimiter.throttle(clientIp, n)
                     to.write(buf, 0, n)
                     to.flush()
                     counter.addAndGet(n.toLong())
